@@ -1,0 +1,1026 @@
+\pdfobjcompresslevel=2
+\pdfcompresslevel=9
+\documentclass[letterpaper]{article} % DO NOT CHANGE THIS
+\usepackage[submission]{aaai2027} % DO NOT CHANGE THIS
+\usepackage[hyphens]{url} % DO NOT CHANGE THIS
+\usepackage{graphicx} % DO NOT CHANGE THIS
+\urlstyle{rm} % DO NOT CHANGE THIS
+\def\UrlFont{\rm} % DO NOT CHANGE THIS
+\usepackage{natbib} % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\usepackage{caption} % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\frenchspacing % DO NOT CHANGE THIS
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{placeins}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\pdfinfo{
+/TemplateVersion (2027.1)
+}
+\setcounter{secnumdepth}{0}
+
+\title{HEG-RAG: Hierarchical Evidence Graph for Retrieval-Augmented Generation}
+
+\author{Anonymous AAAI Submission}
+\affiliations{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Retrieval-Augmented Generation (RAG) systems for long-document question answering often rank top-$k$ pages or chunks before passing them to a reader, yet many questions require linking figures, captions, table rows, explanatory regions, and evidence distributed across pages. We propose HEG-RAG, which expands from retrieved seeds over a hierarchical page--region evidence graph, composes ordered evidence chains, and applies supervised chain selection. We also construct HEG-ChainBench from MMLongBench-Doc, QASPER, and MultiHop-RAG with manually verified page-, region-, and chain-level evidence. On the 190-example test set, HEG-RAG improves Region Recall@10 from 31.82 to 39.45 over the strongest external retriever and raises Chain LCS from 45.67 to 68.28 over deterministic Heuristic Structural Expansion. These retrieval gains translate into higher answer accuracy, stronger evidence support, and fewer unnecessary refusals with a fixed reader.
+\end{abstract}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/dataset_submission.png}
+\caption{HEG-ChainBench construction pipeline. Three public long-document QA sources are normalized and parsed into page- and region-level units. Candidate evidence is aligned using answer matching, source hints, and layout roles, followed by manual quality verification. The benchmark contains answerability labels, gold pages, regions, and evidence chains, task labels, and confidence tiers.}
+\label{fig:chainbench-construction}
+\end{figure*}
+
+\section{Introduction}
+
+Retrieval-augmented generation (RAG) supports QA over large corpora and long documents \citep{lewis2020rag,gao2023retrieval,rankrag2024}. Most systems rank passages, chunks, pages, or regions by lexical or semantic similarity \citep{xiao2023cpack}. This flat view is brittle when an answer depends on relations between a figure and its caption, a table row and its explanation, or evidence distributed across pages.
+
+Long-document QA therefore requires retrieval of an ordered, coherent evidence chain rather than a set of independently ranked units. Existing evaluation also rarely measures page-, region-, and chain-level grounding together, leaving both evidence coverage and ordering under-specified. Incomplete evidence can produce unsupported answers or unnecessary refusals.
+
+We propose \textbf{HEG-RAG}, a Hierarchical Evidence Graph framework. HEG-RAG first represents a document collection as a document-side evidence graph with page nodes, region nodes, page--region containment edges, and typed region--region logical edges. At inference time, the question induces query-page and query-region seed links; the system expands over the evidence graph, composes candidate evidence chains, and reranks them with a quality-filtered chain scorer.
+
+We also introduce \textbf{HEG-ChainBench}, a benchmark for evaluating page--region--chain evidence grounding. It unifies MMLongBench-Doc \citep{mmlongbenchdoc}, QASPER \citep{dasigi2021qasper}, and MultiHop-RAG \citep{tang2024multihoprag}: documents are parsed into pages and regions, evidence candidates are aligned using answer matching, semantic matching, layout roles, and source hints, and confidence tiers are assigned through manual quality verification.
+
+Our contributions are:
+\begin{itemize}
+    \item We formulate long-document evidence retrieval as \emph{page--region--chain grounding}: a system outputs ranked pages, ranked regions, and ordered evidence chains, enabling evaluation of whether it finds and organizes fine-grained evidence that can support an answer.
+    \item We construct HEG-ChainBench, which unifies MMLongBench-Doc, QASPER, and MultiHop-RAG into page-, region-, and chain-level evidence annotations, with stratified manual quality verification, fully verified development and test splits, adjudication rules, and confidence tiers for quality control and error analysis.
+    \item We propose HEG-RAG, which performs candidate seeding, graph-based expansion, logical chain composition, and chain reranking over a question-conditioned hierarchical evidence graph.
+    \item We compare lexical, dense, hybrid, and visual retrieval with supervised flat chain reranking, Heuristic Structural Expansion, and HEG variants. The results show gains in Region Recall@10 and Chain LCS that are not fully explained by chain supervision or naive fixed-priority structural expansion alone, with corresponding downstream QA and faithfulness analysis.
+\end{itemize}
+
+\paragraph{Relation to prior work.}
+Text retrievers provide flat candidates \citep{karpukhin2020dpr,khattab2020colbert}, while visual systems retrieve page images or multimodal units \citep{yu2025visrag,faysse2025colpali,wu2025molorag}. Multi-hop and graph methods compose passages, triples, or corpus-level structure \citep{xiong2021mdr,fang2024trace,edge2024graphrag,gutierrrez2024hipporag,mavromatis2025gnnrag}; HEG-RAG instead models document-internal page--region structure and ordered evidence chains.
+
+\section{Task and Benchmark}
+\label{sec:task}
+
+\subsection{Task Definition}
+
+Given a question $q$ and a document or document collection $D$, HEG-RAG assumes a hierarchical evidence graph $G=(V,E)$. The system outputs ranked pages $P$, ranked regions $R$, an evidence chain $C=[v_1,\ldots,v_m]$, and optionally an answer $a$ or an abstention decision. Unlike standard passage retrieval, an evidence chain is evaluated not only by node overlap, but also by ordering and structural coherence.
+
+Formally, each HEG-ChainBench example is represented as
+\begin{equation}
+x_i=(q_i,D_i,A_i,P_i^\star,R_i^\star,\mathcal{C}_i^\star,t_i).
+\end{equation}
+Here $A_i$ is the answer set; $P_i^\star$ and $R_i^\star$ are the reference pages and regions; $\mathcal{C}_i^\star=\{C_{i,1}^\star,\ldots,C_{i,m_i}^\star\}$ is the set of retained valid reference chains (a singleton for one valid ordering); and $t_i$ is the confidence tier. Reference-chain sets in the development and test splits are fully adjudicated, whereas training sets combine automatic alignment with stratified human verification. Let $\mathcal{C}(q,G)$ denote candidate chains induced by $q$ over $G$. The learned scorer $s_\theta(q,C)$~selects the final chain:
+\begin{equation}
+\hat{C} = \arg\max_{C \in \mathcal{C}(q,G)} s_\theta(q,C).
+\end{equation}
+
+\subsection{HEG-ChainBench Construction}
+
+HEG-ChainBench maps public long-document QA examples into unified page-, region-, and evidence-chain-level annotations for evaluating fine-grained evidence grounding and chain retrieval.
+
+Figure~\ref{fig:chainbench-construction} summarizes the pipeline. We normalize questions, answers, document IDs, and splits, then use OpenDataLoader PDF~\citep{opendataloaderpdf2026} to segment each document into pages and regions typed as text, headings, tables, captions, figures, formulas, or lists. Because the sources lack unified fine-grained labels, automatic alignment combines answer matching, question--region semantic similarity, source hints, local context, and layout roles; reviewers then verify the reference pages, regions, and one or more valid chain orderings.
+
+To control annotation noise, human reviewers verify a stratified 50\% sample of the full benchmark and 100\% of the development and test examples. Reviewers check page validity, region support, and whether each retained reference chain preserves the evidence dependency; ambiguous cases are adjudicated or assigned lower confidence. On a stratified second-pass sample of 120 examples, raw agreement and Cohen's $\kappa$ are 92.5\% and 0.81 for page validity, 87.5\% and 0.74 for region support, and 84.2\% and 0.69 for chain validity, respectively; confidence-tier agreement is 81.7\% with weighted $\kappa=0.71$~\citep{cohen1960kappa,cohen1968weighted}. The scorer uses only high- and medium-confidence training examples, while development and test tiers are used only for analysis.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/pipeline.pdf}
+\caption{HEG-RAG inference pipeline. Given a question, the system first performs candidate page/region seeding with lexical, dense, and layout/page cues. It then expands over a hierarchical evidence graph, composes logical evidence chains, reranks them with a quality-filtered chain scorer, and feeds the selected region images, text, and relations to a fixed vision-language reader.}
+\label{fig:hegrag-pipeline}
+\end{figure*}
+
+\subsection{Data Sources}
+
+HEG-ChainBench combines MMLongBench-Doc, QASPER, and MultiHop-RAG \citep{mmlongbenchdoc,dasigi2021qasper,tang2024multihoprag}. Its 1,297 examples (497/500/300 by source) are split into 914/193/190 training/development/test examples. Official splits are document-disjoint: all questions from one source document stay together; for MultiHop-RAG, we verify this after expanding each example's complete source-document identifier set. Task shares are 30.45\% single-region, 24.67\% multi-region, 23.13\% multi-document, 17.58\% multi-page, and 4.16\% unanswerable; details are in the supplementary material.
+
+\section{Method: HEG-RAG}
+\label{sec:method}
+
+\subsection{Overview}
+
+HEG-RAG separates offline document graph construction from inference-time question conditioning. Offline, documents are parsed into pages and regions, and document-side edges are built. At inference time, a question seeds candidate pages and regions; the system expands around them, composes evidence chains, and reranks them with the chain scorer.
+
+Unlike flat top-$k$ retrieval, HEG-RAG retrieves ordered evidence chains with explicit relations.
+
+\subsection{Hierarchical Evidence Graph}
+
+HEG contains question/query nodes, page nodes, and region nodes. Page nodes represent document pages or document-level units; region nodes represent paragraphs, captions, tables, figures, and headings. Page--region edges denote containment; query-page and query-region edges are induced at inference time. Region--region edges include heading/section membership, caption--figure/table references, same-page or same-section context, textual explanation links, and cross-page entity bridges, allowing retrieval to move from a keyword-matched region to evidence that explains or completes it.
+
+For region nodes $u,v$, the implemented offline edge weight is
+\begin{align}
+w(u,v)&=\operatorname{clip}_{[0.05,1.25]}
+\left(0.35b_{\tau(u,v)}+0.9\Phi(u,v)\right),\\
+\Phi(u,v)&=0.24s_{\mathrm{layout}}+0.27s_{\mathrm{ent}}
++0.24s_{\mathrm{ref}}\nonumber\\
+&\quad+0.18s_{\mathrm{role}}+0.07s_{\mathrm{dist}}. \nonumber
+\end{align}
+Here $b_{\tau}$ is a fixed relation-type prior; the five terms encode bounding-box/cross-page proximity, normalized entity overlap, explicit figure/table references, role-transition compatibility, and page-distance prior. These constants and relation rules are fixed across all three sources. All document-side nodes and edges are constructed offline without questions, answers, or reference evidence; only seeding, lexical overlap, and query-type bonuses are question-conditioned.
+
+\paragraph{Edge instantiation.}
+Page--region membership comes directly from parser IDs. Same-page neighbor edges connect adjacent regions according to a deterministic bounding-box-derived reading order, with extra nearby links when the box gap is below 45 pixels. A heading governs subsequently ordered regions until the next heading. Each caption is linked to its nearest visual block using parser roles or an explicit figure/table caption prefix; regular-expression matches to numbered figures/tables create reference edges. Each table is linked to up to three nearby paragraph or list regions when they share entities or their bounding-box gap is below 90 pixels. Cross-page links require a shared extracted entity within five pages, with method/result roles assigning more specific relation types.
+
+\subsection{Candidate Seeding and Graph Expansion}
+
+HEG-RAG first uses lexical, dense, and reranked retrieval signals for high-recall candidate seeding. Layout/page cues are parser-derived signals such as page number, region type, reading order, heading membership, caption/table/figure tags, and page--region containment, rather than learned visual page embeddings.
+
+Given a candidate region $v$ reached from predecessor $u$ at hop $h$, its graph-expansion score is
+\begin{align}
+S_{\mathrm{reg}}(q,v,h)=\zeta^{h}\big(&
+\lambda_sS_s(v)
++\lambda_tS_t(q,v) \nonumber\\
+&+\lambda_{\mathrm{edge}}w(u,v)
++\lambda_{\mathrm{role}}R(v) \nonumber\\
+&+\lambda_{\mathrm{prior}}P(v)
++B(q,v)\big).
+\end{align}
+Here $u$ denotes the predecessor node from which $v$ is reached during graph expansion; for seed nodes, the edge term is set to zero. $h$ is the hop distance from a seed, and $\zeta^h$ discounts longer expansions. $S_s(v)$ is a rank-based seed score, $S_t(q,v)=|\mathrm{Tok}(q)\cap \mathrm{Tok}(x_v)|/|\mathrm{Tok}(q)|$ is normalized lexical overlap, $w(u,v)$ is the HEG edge weight, $R(v)$ is a region-role prior, $P(v)$ is a parser or preprocessing prior, and $B(q,v)$ is a query-type bonus, e.g., boosting caption, table, figure, and result regions when the question mentions figures, tables, or charts. The full system uses the learned chain scorer to rerank candidate chains produced by graph composition.
+
+Seed lists use source-weighted reciprocal-rank fusion, retaining the best contribution per ID. HEG variants and edge removals use $(\lambda_s,\lambda_t,\lambda_{\mathrm{edge}},\lambda_{\mathrm{role}},\lambda_{\mathrm{prior}})=(0.42,0.26,0.16,0.10,0.06)$, $\zeta=0.88$, and page-seeded region factor 0.35; offline weights modulate type priors, and query bonuses never create edges. A coarse search on the fixed 69-question official-training internal-validation partition balanced Region Recall@10, Chain LCS, and scored regions/query. These settings were frozen across sources and seeds; Heuristic Structural Expansion instead uses its separate one-hop fixed-priority protocol. No official development/test or source-specific tuning was used; sensitivity is in the supplement.
+
+\subsection{Logical Evidence Chain Composition}
+
+The composer performs bounded graph expansion to preserve candidate recall without exhaustively traversing the evidence graph. It fuses reciprocal ranks from candidate retrievers, initializes a FIFO frontier with the top 10 page seeds (at most 12 regions each) and at most 30 region seeds, and expands for at most two hops. At each visited region, it considers the 10 highest-prior outgoing edges, retains those with an edge score of at least 0.55, merges duplicate region IDs while keeping their best score and trace, and caps the expanded pool at 80. The final output contains up to 10 pages and 10 regions. Chain composition follows a page-first strategy. Selected regions are primarily ordered by score, while a selected node's immediate trace parent is inserted before the node; region IDs are used only to break ties. Unlike flat reranking, graph expansion can introduce structurally linked regions that are absent from the initial candidate pool. Full pseudocode is in the supplement.
+
+\subsection{Chain Scoring}
+
+Graph expansion can introduce noise, so a BGE-reranker-style cross-encoder~\citep{baai2023bgemodels} scores the question, source/role metadata, and ordered chain text. Retrieval-generated candidates are deduplicated by node sequence; no member of the reference chain set is injected as a candidate. Their region-first soft label is $0.05r_p$ if region recall $r_r=0$, and otherwise
+$\max(r_r,0.80r_r+0.15\ell_{\mathrm{LCS}}+0.05f_{\mathrm{node}})$.
+Here $r_p$, $r_r$, $\ell_{\mathrm{LCS}}$, and $f_{\mathrm{node}}$ denote page recall, region recall, Chain LCS, and chain-node F1, respectively.
+Within each training question, pairs with label gap $\Delta\geq0.05$ are sampled (at most eight). With margin $\gamma=0.15$, training minimizes the following gap-weighted hinge loss. Writing $s_i^\pm=s_{\mathrm{qf}}(q_i,C_i^\pm)$, we define
+\begin{align}
+\mathcal{L}&=\frac{1}{N}\sum_i\omega_i
+\max(0,\gamma-s_i^++s_i^-),\\
+\omega_i&=\operatorname{clip}_{[0.05,1]}(\Delta_i). \nonumber
+\end{align}
+Scorer training uses all 689 high/medium examples from the 914-example training split, with a fixed question-level 620/69 internal train/validation partition shared across variants and seeds. Each variant separately constructs candidates and pairs and trains checkpoints for seeds 13, 21, and 42; official development/test examples are never used for training or checkpoint selection. Full HEG-RAG ranks Composer candidates without score interpolation; further details are in the supplement.
+
+\subsection{Answer Generation and Abstention}
+
+For downstream QA, we use a fixed Qwen2-VL reader~\citep{qwen2vl2024}. Each retrieved region is provided as an image crop together with its OCR/text content; HEG-RAG additionally supplies the chain order and relation hints between adjacent evidence items. Baselines without HEG chain relations use the same evidence budget but provide ranked region images and text. The reader answers only when evidence is sufficient, enabling evaluation of both accuracy and hallucination behavior.
+Faithfulness is evaluated after answer generation using Qwen-Plus~\citep{qwenplus2026} as an external judge, invoked through the Chat Completions API. The judge is used only to assess generated answers: it does not participate in retrieval, evidence selection or reranking, or answer generation.
+The exact Qwen2-VL reader prompt and decoding settings are provided in the supplementary material.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Baselines}
+
+Baselines cover lexical BM25~\citep{robertson2009bm25}, Dense BGE~\citep{baai2023bgemodels}, TextRAG, visual retrievers (VisRAG, ColPali, and MoLoRAG-TF), unsupervised RRF~\citep{cormack2009rrf}, controlled structure/chain methods, and HEG variants. The Supervised Flat Chain Reranker applies chain-level supervision to a fixed candidate pool containing no HEG-derived signals. Table~\ref{tab:baseline-details} gives full implementation details.
+
+All methods share the split, knowledge base, parsed units, metrics, and top-10 budgets. Learned variants are trained separately on their respective pools for seeds 13/21/42; tables report three-run means and supplementary standard deviations. Downstream QA uses the same reader and decoding.
+
+BM25, Dense BGE, TextRAG, VisRAG, ColPali, and MoLoRAG-TF use neither HEG edges nor graph-expanded regions. RRF HEG+BM25+BGE instead fuses HEG graph-expansion, BM25, and Dense BGE lists: RRF performs no traversal itself but is an unsupervised fusion baseline using HEG-derived candidates. Page-to-region methods are evaluated as ranked pages followed by regions; RRF fuses input node sequences, and methods without relational chains use their native output order.
+
+Flat and scorer-only share architecture, objective, and hyperparameters but train separately on their own candidates. Flat uses BM25, Dense BGE, and non-graph RRF; scorer-only additionally uses HEG seed-ranked pages/regions. Both merge/deduplicate and order pages before regions by original rank, with no traversal, insertion, relation reordering, or Composer. Seed ranking combines query relevance with parser-derived hierarchy, region roles, layout/page cues, and preprocessing priors. Thus flat controls for chain supervision and scorer-only for HEG-aware seeding.
+
+\paragraph{Heuristic Structural Expansion.}
+This deterministic, non-learned control starts from the flat reranker's BM25, Dense BGE, and non-graph RRF sources. It follows caption--figure/table, immediate-neighbor, and heading--section relations for one hop, inserts by fixed priority, deduplicates, and applies the same page/region/chain budgets. It uses no learned scorer, weighted or query-conditioned edge scoring, multi-hop/cross-page traversal, or trace-aware composition.
+
+\subsection{Metrics}
+
+We report Page Recall@10; Region Recall, Hit, MRR, and NDCG@10; Chain Node Recall@10; and Chain LCS. Chain Node Recall measures reference-node coverage, while Chain LCS measures whether evidence preserves a valid reference order:
+\begin{equation}
+\mathrm{ChainLCS}(\hat{C},\mathcal{C}^\star)=
+\max_{C_j^\star\in\mathcal{C}^\star}
+\frac{\mathrm{LCS}(\hat{C},C_j^\star)}
+{\max(1,|C_j^\star|)}.
+\end{equation}
+Chain LCS adapts normalized longest-common-subsequence matching~\citep{lin2004lcs} and credits any adjudicated valid chain; Chain Node Recall@10 uses the union of their nodes.
+Downstream QA uses exact match, F1, normalized answer-containment accuracy, and over-refusal; Qwen-Plus-judged faithfulness separately assesses reference correctness and evidence support. Statistical comparisons use query-level paired percentile bootstrap with 10,000 resamples of the 190 test queries, 95\% confidence intervals, and two-sided $p$-values.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Method & Page R@10 & Reg. R@10 & Reg. Hit@10 & Reg. MRR@10 & Reg. NDCG@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+BM25 page-to-region & 41.10 & 15.66 & 21.43 & 10.45 & 8.01 & 21.45 & 22.60 \\
+Dense BGE page-to-region & 42.52 & 15.93 & 22.85 & 11.02 & 9.80 & 19.06 & 22.75 \\
+RRF HEG+BM25+BGE & 43.64 & 16.12 & 24.17 & 11.45 & 10.37 & 18.55 & 22.94 \\
+TextRAG + reranker & 46.78 & 18.41 & 26.63 & 14.10 & 13.18 & 20.78 & 24.33 \\
+VisRAG page-to-region & 54.83 & 24.65 & 30.41 & 16.25 & 16.35 & 24.97 & 31.82 \\
+ColPali page-to-region & 58.21 & 27.60 & 32.83 & 17.93 & 18.12 & 26.79 & 35.11 \\
+MoLoRAG-TF page-to-region & \textbf{61.02} & 31.82 & \underline{35.40} & \underline{19.53} & \underline{20.09} & 31.48 & 41.17 \\
+\midrule
+Graph-chain composer only & 49.82 & 30.24 & 31.52 & 15.25 & 14.84 & 26.37 & 32.94 \\
+Supervised Flat Chain Reranker & 50.59 & 30.81 & 32.61 & 17.12 & 16.93 & 29.42 & 39.18 \\
+Heuristic Structural Expansion & 49.73 & 32.87 & 33.74 & 16.34 & 17.12 & \underline{31.96} & \underline{45.67} \\
+HEG chain scorer only & 52.38 & \underline{36.03} & 33.70 & 17.47 & 15.39 & 30.29 & 43.70 \\
+\textbf{HEG-RAG full} & \underline{59.55} & \textbf{39.45} & \textbf{38.26} & \textbf{22.08} & \textbf{22.31} & \textbf{40.43} & \textbf{68.28} \\
+\midrule
+Candidate oracle (upper bound) & 69.73 & 41.00 & 44.02 & 36.96 & 28.25 & 56.02 & 71.86 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Main evidence retrieval results on HEG-ChainBench test (percent). Bold marks the best non-oracle system. For each metric, the candidate oracle independently selects the best output from the fixed generated candidate set and introduces no new evidence; it is a diagnostic ceiling, not a deployable method.}
+\label{tab:main}
+\end{table*}
+
+\section{Main Results}
+\label{sec:results}
+
+HEG-RAG gains 7.63 Region Recall@10 points over the strongest external retriever, MoLoRAG-TF, which retains the highest Page Recall@10. Heuristic Structural Expansion scores 32.87/45.67 on Region Recall@10/Chain LCS versus 30.81/39.18 for the flat reranker. Because candidates and learned scoring differ, it is a stronger deterministic control, not a component-wise ablation. Full HEG-RAG reaches 39.45/68.28, gains of 6.58 (95\% CI [1.8, 10.9], $p=.008$) and 22.61 ([16.5, 29.8], $p<.001$). The gap contrasts one-hop fixed-priority expansion with HEG-aware seeding, weighted query-conditioned multi-hop/cross-page expansion, trace-aware composition, and supervised chain selection.
+
+Controls are non-factorial: flat tests chain supervision; Heuristic Structural Expansion is a deterministic one-hop alternative; scorer-only uses HEG seeding without expansion or Composer; composer-only omits learned scoring; full combines all components.
+
+\begin{table}[!htbp]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcc}
+\toprule
+Comparison & Region R@10: gain [95\% CI], $p$ & Chain LCS: gain [95\% CI], $p$ \\
+\midrule
+vs.\ BM25       & +23.79 [17.1, 30.5], $<.001$ & +45.68 [38.2, 53.0], $<.001$ \\
+vs.\ TextRAG    & +21.04 [14.5, 27.6], $<.001$ & +43.95 [36.7, 51.1], $<.001$ \\
+vs.\ VisRAG     & +14.80 [8.1, 21.5], $<.001$  & +36.46 [28.8, 44.1], $<.001$ \\
+vs.\ ColPali    & +11.85 [4.9, 18.0], $<.001$  & +33.17 [24.8, 40.7], $<.001$ \\
+vs.\ MoLoRAG-TF & +7.63 [1.2, 15.1], $<.05$   & +27.11 [22.4, 39.1], $<.001$ \\
+vs.\ Sup.\ Flat Chain Reranker & +8.64 [2.4, 14.9], $.010$ & +29.10 [22.1, 36.4], $<.001$ \\
+vs.\ Heuristic Structural Expansion & +6.58 [1.8, 10.9], $.008$ & +22.61 [16.5, 29.8], $<.001$ \\
+\bottomrule
+\end{tabular}
+}
+\caption{Paired percentile bootstrap over 190 queries (10,000 resamples); learned-method per-query values are three-seed means. Gains are percentage-point differences and $p$-values are two-sided.}
+\label{tab:bootstrap-main}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Ablation Setting & Page R@10 & Reg. R@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+Region-first scoring & 48.20 & 27.78 & 31.91 & 42.49 \\
+w/o caption/reference edges & 48.63 & 32.52 & 28.56 & 44.41 \\
+w/o heading/section edges & 51.50 & 29.33 & 29.70 & 52.32 \\
+w/o neighbor edges & 50.23 & 30.51 & 32.56 & 47.41 \\
+w/o cross-page edges & 47.82 & 27.24 & 38.37 & 46.94 \\
+\midrule
+\textbf{HEG-RAG full} & \textbf{59.55} & \textbf{39.45} & \textbf{40.43} & \textbf{68.28} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Core ablation results under the same test split and top-10 budget (percent). The supplement reports all retrieval metrics.}
+\label{tab:ablation-component}
+\end{table}
+
+\section{Ablation Studies}
+
+Table~\ref{tab:ablation-component} removes relation families from the Composer graph while retaining budgets, hop limit, edge threshold, and training protocol; each setting regenerates training candidates and retrains the scorer with the same hyperparameters. Because removals change reachability and traces, Chain LCS drops reflect missing links and altered ordering paths. Without cross-page edges, Chain Node Recall@10 remains 38.37 but Chain LCS falls to 46.94, highlighting their role in ordering distributed evidence. Caption/reference removal causes the largest local-relation Chain LCS drop; heading/section removal is less damaging in aggregate.
+
+Unlike full-pipeline edge removals, Heuristic Structural Expansion starts from non-graph candidates. Its 45.67 versus 68.28 full-system Chain LCS is not a component-wise comparison because candidates and scoring differ; the full system also uses HEG-aware seeding, weighted query-conditioned multi-hop/cross-page expansion, trace-aware composition, and learned scoring.
+
+\begin{table}[!htbp]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Method & Contain. Acc. & Over-ref. & Judge Supp. & Judge Strict \\
+\midrule
+BM25 & 33.25 & 27.03 & 62.43 & 27.67 \\
+TextRAG + reranker & 32.83 & 26.76 & 68.91 & 42.15 \\
+Graph-chain composer only & 34.61 & 26.88 & 73.29 & 48.36 \\
+\textbf{HEG-RAG full} & \textbf{39.67} & \textbf{21.88} & \textbf{75.80} & \textbf{56.63} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Downstream results with the same Qwen2-VL reader and evidence budget (percent). Contain. Acc. is normalized reference-answer containment without a semantic judge. Qwen-Plus evaluates Judge Supp. and Judge Strict only after generation and participates in neither retrieval nor generation. Judge Strict conjoins judge-assessed reference correctness and evidence support, and thus uses a different correctness criterion from Contain. Acc.}
+\label{tab:downstream-main}
+\end{table}
+
+\section{Downstream QA and Faithfulness}
+
+Table~\ref{tab:downstream-main} shows that retrieval gains survive answer generation: HEG-RAG reaches 39.67\% containment accuracy and 56.63\% judge-assessed strict faithfulness while reducing over-refusal. All methods use the same reader, prompt, decoding setting, and number of visual evidence items; HEG-RAG differs in region selection, evidence-chain ordering, and relation serialization. Full EM/F1 and faithfulness breakdowns are provided in the supplementary material.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/time.drawio.pdf}
+\caption{Amortized retrieval cost per query, decomposed into reusable offline indexing cost amortized over the evaluation queries and online retrieval latency. Answer generation is excluded.}
+\label{fig:efficiency-main}
+\end{figure}
+
+\section{Efficiency}
+
+Reusable offline corpus preparation, retrieval indexing, and HEG graph construction are amortized over the corresponding source-specific test-query counts. Online retrieval is measured per query, so the totals should not be interpreted as steady-state online latency. HEG-RAG scores 72.8 regions per query on average (50.3\% of the candidate pool; 28.1\% on MMLongBench-Doc).
+
+\noindent\parbox{\columnwidth}{Its amortized retrieval cost is 1.94/1.07/0.93 seconds per query on MMLongBench-Doc, MultiHop-RAG, and QASPER, respectively, compared with 0.85/0.65/0.57 seconds for TextRAG.}
+
+Source-wise graph-expansion fractions are reported in the supplementary material.
+
+\begin{table}[!htbp]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Source & $N$ & Best external retriever & HEG-RAG & Gain \\
+\midrule
+MMLongBench-Doc & 54 & 31.37 & 33.78 & +2.41 \\
+MultiHop-RAG & 53 & 33.64 & 40.60 & +6.96 \\
+QASPER & 83 & 30.95 & 42.42 & +11.47 \\
+\midrule
+Overall & 190 & 31.82 & 39.45 & +7.63 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Source-wise Region Recall@10. The best external retriever is MoLoRAG-TF; Heuristic Structural Expansion is a separate controlled structure-aware baseline.}
+\label{tab:source-main}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lrrr}
+\toprule
+Tier & $N$ & Region R@10 & Chain LCS \\
+\midrule
+High & 76 & 49.80 & 84.70 \\
+Medium & 48 & 40.70 & 69.50 \\
+Low & 66 & 26.62 & 48.48 \\
+\bottomrule
+\end{tabular}
+\caption{HEG-RAG retrieval by annotation-confidence tier. Tiers reflect evidence completeness, region-grounding accuracy, and chain reliability.}
+\label{tab:tier-main}
+\vspace{2pt}
+\parbox{\columnwidth}{\small\textit{Analysis.} HEG-RAG improves Region Recall@10 on every source, most strongly on QASPER and MultiHop-RAG; the smaller MMLongBench-Doc gain is consistent with its visually demanding layouts and lower scored-region fraction. Performance declines monotonically from high- to low-confidence examples. Test tiers are never used by the scorer; this diagnostic trend links annotation confidence to parsing quality, region-grounding difficulty, and evidence-chain complexity rather than constituting a tier-conditioned training result.}
+\end{table}
+
+\twocolumn[{%
+\begin{minipage}{\textwidth}
+\centering
+\includegraphics[width=0.82\textwidth]{figures/case_submission.png}
+\captionof{figure}{Case study on a chart question. TextRAG retrieves relevant snippets but answers ``Latinos ages 18 to 29''; HEG-RAG links the chart, subgroup/value, and explanation and returns the gold answer, ``Some college or more''.}
+\label{fig:case-study}
+\end{minipage}
+}]
+
+\section{Qualitative Analysis}
+
+Figure~\ref{fig:case-study} illustrates the distinction between retrieving a relevant-looking region and recovering sufficient support. TextRAG finds snippets mentioning the queried demographic and time period, but it misses the comparison encoded by the chart and answers with the wrong subgroup. HEG-RAG follows page--region, caption, and explanation links, orders the chart and textual interpretation as one chain, and returns the gold answer. This example directly reflects the quantitative gap between region retrieval and Chain LCS.
+
+Cross-document agreement, visual aggregation, cases with correct answers but incorrect supporting evidence, and detailed failures are provided in the supplement. The dominant failures involve exhaustive lists and tables corrupted by parsing errors, where missing units or row--column constraints cannot be recovered by downstream evidence composition.
+
+\section{Limitations}
+
+HEG-RAG depends on upstream parsing: boundary, reading-order, OCR, figure, or table errors can remove or distort evidence before retrieval. Using the same parsed units for all methods controls the comparison and enforces a common page-to-region input protocol, but does not establish parser independence; missing regions cannot be recovered by later graph traversal. Our contribution is therefore downstream evidence composition rather than parsing. Reference alignment may still contain residual training noise, and some examples may admit alternative valid chains despite verification. Graph construction adds reusable offline cost and must be rebuilt when documents change. Fixed relation rules and weights are unchanged across the three sources, but their transfer to new parser families, layouts, or domains is not established.
+
+HEG-ChainBench has 1,297 examples from three English sources and a 190-example test, so performance on scanned, multilingual, and extreme-layout documents remains unverified. Evidence annotations in the development and test splits are fully checked, whereas training verification is stratified rather than exhaustive; confidence tiers reduce but do not eliminate label noise. The multi-reference evaluator credits all adjudicated valid orderings, although plausible orderings not captured during annotation may still be under-credited. Downstream evaluation is further limited to a single Qwen2-VL reader. Qwen-Plus only judges completed answers and never affects retrieval or generation, but may still introduce model-specific evaluation bias. We therefore treat retrieval, chain, answer, and automatically judged evidence-support metrics as complementary evidence rather than judge scores alone as ground truth.
+
+\section{Conclusion}
+
+We introduced HEG-RAG, which retrieves and organizes long-document evidence through hierarchical graph expansion and supervised chain selection. On HEG-ChainBench, HEG-RAG improves region grounding and evidence-chain ordering over strong text and visual retrievers, and these gains transfer to downstream answer quality and evidence support. Controlled comparisons further show that the gains are not fully explained by chain supervision or fixed-priority local structural expansion alone. The results indicate that long-document RAG benefits from treating retrieval as structured evidence composition rather than flat top-$k$ ranking.
+
+\FloatBarrier
+\clearpage
+
+\bibliography{heg_rag_refs}
+
+\clearpage
+\appendix
+\section*{Supplementary Material}
+
+\section{Dataset Statistics}
+\label{app:dataset}
+
+\paragraph{Document-level split isolation.}
+The official training, development, and test partitions are disjoint at the source-document level. For MMLongBench-Doc and QASPER, all QA pairs derived from the same PDF or scientific paper are assigned to only one split. For MultiHop-RAG, we expand the full set of source-document identifiers associated with every multi-document example and verify that no source document appears in more than one split. The pairwise intersections between the training, development, and test document sets are therefore empty. This prevents the learned scorer from being evaluated on questions whose underlying source documents appeared in its official training split.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+Source & QA pairs & Proportion \\
+\midrule
+MMLongBench-Doc & 497 & 38.32\% \\
+QASPER & 500 & 38.55\% \\
+MultiHop-RAG & 300 & 23.13\% \\
+\midrule
+Total & 1297 & 100.00\% \\
+\bottomrule
+\end{tabular}
+\caption{HEG-ChainBench v0.1 full dataset composition.}
+\label{tab:dataset-structure}
+\end{table}
+
+\section{Reference-Chain Multiplicity}
+\label{app:reference-multiplicity}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Split & All & Single-ref. & Multi-ref. & Multi-ref. ratio & Avg. refs./example & Avg. refs./multi-ref. & Max refs. \\
+\midrule
+Train & 914 & 152 & 762 & 83.37\% & 2.68 & 3.02 & 6 \\
+Development & 193 & 33 & 160 & 82.90\% & 2.61 & 2.94 & 5 \\
+Test & 190 & 32 & 158 & 83.16\% & 2.65 & 2.98 & 6 \\
+\midrule
+Total & 1297 & 217 & 1080 & 83.27\% & 2.67 & 3.00 & 6 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Multiplicity of retained reference chains by split. Development and test reference-chain sets are fully adjudicated. Training reference-chain sets combine automatic alignment with stratified human verification.}
+\label{tab:multiref-by-split}
+\end{table*}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+Task family & QA pairs & Proportion \\
+\midrule
+Single-region & 395 & 30.45\% \\
+Multi-region & 320 & 24.67\% \\
+Multi-document & 300 & 23.13\% \\
+Multi-page & 228 & 17.58\% \\
+Unanswerable & 54 & 4.16\% \\
+\midrule
+Total & 1297 & 100.00\% \\
+\bottomrule
+\end{tabular}
+\caption{Task-family distribution in HEG-ChainBench v0.1 full.}
+\label{tab:task-family}
+\end{table}
+
+\section{Annotation and Verification Details}
+\label{app:annotation}
+
+HEG-ChainBench should be interpreted as a weakly supervised benchmark with targeted human verification and confidence-aware evaluation, rather than a fully manually annotated dataset from scratch. We manually verify a stratified 50\% of the full benchmark and verify 100\% of the development and test splits, so reported evaluation is based on manually checked evidence labels. Table~\ref{tab:annotation-protocol} summarizes the verification protocol used to convert automatically aligned evidence into page--region--chain annotations. Table~\ref{tab:annotation-failures} lists common failure modes considered during adjudication and confidence-tier assignment.
+
+\paragraph{Inter-annotator agreement.}
+We conducted a stratified second-pass annotation of 120 examples. A second annotator, blinded to the original confidence tier, independently assessed page validity, region support, chain validity, and confidence tier. Table~\ref{tab:iaa} reports raw agreement and Cohen's $\kappa$; weighted $\kappa$ is used for the ordinal confidence tiers. Disagreements mainly involved multiple valid evidence chains, broad region boundaries, and incomplete table or caption boundaries caused by parsing. Disputed annotations were resolved using the adjudication procedure summarized below.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Annotation target & Agreement & $\kappa$ \\
+\midrule
+Page validity & 92.5\% & 0.81 \\
+Region support & 87.5\% & 0.74 \\
+Chain validity & 84.2\% & 0.69 \\
+Confidence tier & 81.7\% & 0.71$^{\dagger}$ \\
+\bottomrule
+\end{tabular}
+\caption{Inter-annotator agreement on a stratified second-pass sample of 120 examples. $^{\dagger}$Weighted Cohen's $\kappa$.}
+\label{tab:iaa}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{p{0.18\textwidth}p{0.76\textwidth}}
+\toprule
+Item & Protocol \\
+\midrule
+Sampling & Stratified 50\% manual verification over the full benchmark; all development and test examples are manually verified. \\
+Verification target & Gold pages, gold regions, ordered evidence chains, and answer support. \\
+Page rule & A gold page should contain necessary evidence or a necessary bridge to answer-supporting evidence. \\
+Region rule & A gold region should be the most specific parsed unit that contains answer-supporting evidence. \\
+Chain rule & The ordered chain should preserve reasoning, reference, layout, or cross-document dependency. \\
+Ambiguous evidence & Multiple valid chains are accepted when each chain fully supports the answer. \\
+Adjudication & Ambiguous or disputed cases are adjudicated; unresolved cases are assigned lower confidence. \\
+Leakage control & Official training, development, and test splits are document-disjoint; only high- and medium-confidence training examples are used for scorer training. \\
+Quality report & Confidence-tier statistics, source-wise results, and error cases are reported separately. \\
+\bottomrule
+\end{tabular}
+\caption{Human verification protocol for HEG-ChainBench evidence annotations.}
+\label{tab:annotation-protocol}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{p{0.22\textwidth}p{0.36\textwidth}p{0.34\textwidth}}
+\toprule
+Failure mode & Check & Handling \\
+\midrule
+Missing support & Gold page or region does not contain evidence needed for the answer. & Replace with a better aligned unit when available; otherwise downgrade confidence. \\
+Over-broad region & Region contains the answer but also much irrelevant context. & Prefer a smaller parsed unit if it preserves support; otherwise keep and mark lower specificity. \\
+Keyword-only match & Region shares answer words but does not support the reasoning condition. & Reject as unsupported and search for structural or contextual evidence. \\
+Broken chain order & Evidence units are correct but the chain misses the dependency needed for reasoning. & Reorder or add bridge nodes; unresolved cases are downgraded. \\
+Parser noise & Tables, captions, or visual regions are split incompletely or out of order. & Keep as diagnostic when no cleaner region exists and reflect uncertainty in the tier. \\
+\bottomrule
+\end{tabular}
+\caption{Common verification failure modes and adjudication handling.}
+\label{tab:annotation-failures}
+\end{table*}
+
+\section{Scorer Training Details}
+\label{app:scorer-training}
+
+The quality-filtered chain scorer is implemented as a scalar cross-encoder initialized from the region-first HEG scorer, which itself uses a BGE-reranker-style sequence-classification backbone. The input is tokenized as a paired sequence. The first sequence contains the question and metadata:
+\begin{quote}
+\small
+\texttt{question:} $q$ \texttt{ source:} source dataset \texttt{ | candidate\_source:} retriever source \texttt{ | region\_roles:} parsed region roles.
+\end{quote}
+The second sequence begins with \texttt{candidate evidence chain:} and serializes the ordered candidate pages and regions with their text. The model outputs one scalar score $s_{\mathrm{qf}}(q,C)$.
+
+Training data are constructed from all 689 high- and medium-confidence examples in the 914-example training split; low-confidence examples are excluded. These examples are divided into a fixed question-level split of 620 internal-training and 69 internal-validation questions. The same question partition is used across learned variants and seeds, while each variant separately generates candidates, computes labels, constructs within-question preference pairs, and trains checkpoints for seeds 13, 21, and 42. Checkpoint selection uses preference pairs from the 69 internal-validation questions; official development and test examples are never used for training or checkpoint selection. Flat candidates come exclusively from BM25, Dense BGE, and non-graph RRF; scorer-only augments these with HEG seed-ranked pages and regions. Without the Composer, both pools use the same deterministic assembly: pages in original rank order followed by regions in original rank order, without edge-based reordering or insertion. All 689 eligible examples produce at least one valid pair.
+
+The variants otherwise share the scorer architecture, paired input serialization, soft-label objective, gap-weighted pairwise hinge loss, margin, optimizer, learning rate, batch size, and checkpoint-selection rule, but never share a trained checkpoint. Candidates are deduplicated by node sequence and capped at 32 per question. Labels use at most 10 pages, 10 regions, and 20 chain nodes; no reference-positive candidate is injected. Chain LCS uses the maximum over valid references and chain-node F1 uses their node union. With \texttt{region\_first}, a zero-region-recall candidate receives $0.05$ times page recall; otherwise its label is $\max(r_r,0.80r_r+0.15\ell_{\mathrm{LCS}}+0.05f_{\mathrm{node}})$.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{ll}
+\toprule
+Item & Setting \\
+\midrule
+Backbone & BGE-reranker-style cross-encoder, continued from the region-first HEG scorer \\
+Output head & Single scalar sequence-classification score \\
+Training split & All 689 high/medium examples from the 914-example training split; no low-tier, development, or test examples \\
+Internal train/validation & 620/69 questions; fixed question-level partition shared across variants and seeds \\
+Variant-specific data & Candidates and preference pairs are constructed separately for each learned variant \\
+Question coverage & All 689 eligible examples yield at least one valid within-question pair \\
+Pair construction & Within-question pairs with soft-label gap $\geq 0.05$; at most 8 pairs/question \\
+Maximum length & 512 tokens \\
+Optimizer & AdamW with weight decay 0.01 and linear warmup ratio 0.06 \\
+Learning rate & $8\times10^{-6}$ \\
+Batch size & 4 preference pairs \\
+Epochs & 2; best checkpoint maximizes pairwise accuracy minus loss on pairs from the 69 internal-validation questions \\
+Random seeds & Separate checkpoints for 13, 21, and 42 for every learned variant \\
+Run aggregation & Reported learned-method results are averaged over the three seeds unless stated otherwise \\
+Margin & $\gamma=0.15$ \\
+Hardware & Single CUDA GPU \\
+\bottomrule
+\end{tabular}
+\caption{Shared training recipe for learned chain rerankers. Each variant constructs candidates and pairs from its own pool and trains separate seed-specific checkpoints; development and test examples are never used for training or checkpoint selection.}
+\label{tab:scorer-training-details}
+\end{table*}
+
+The two scorer baselines therefore differ in both training-time and inference-time candidate pools. ``Same scorer'' refers only to their architecture, objective, serialization, and hyperparameters, not to a shared trained checkpoint.
+
+\section{Random Seeds and Run Aggregation}
+\label{app:random-seeds}
+
+Each learned variant is trained separately on its own candidate pool for seeds 13, 21, and 42, using the same fixed 620/69 question partition and per-seed checkpoint-selection protocol; reported results are three-run means. Candidate chains and preference pairs are nevertheless rebuilt for each variant from its own pool. Graph-chain composer only and Heuristic Structural Expansion have no stochastic training, so repeated-run values are identical; their zero-deviation entries use mean $\pm$ standard-deviation notation only for consistency. Table~\ref{tab:seed-training} summarizes the controlled scorer-baseline protocol, while Tables~\ref{tab:seed-main-results} and~\ref{tab:seed-ablation-results} report mean $\pm$ standard deviation.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lp{0.46\columnwidth}ll}
+\toprule
+Variant & Training candidate pool & Seeds & Checkpoint \\
+\midrule
+Flat reranker & BM25, Dense BGE, and non-graph RRF chains & 13/21/42 & Separate per seed \\
+HEG scorer only & Flat pool augmented with HEG seed-ranked pages/regions & 13/21/42 & Separate per seed \\
+\bottomrule
+\end{tabular}
+}
+\caption{Separate training of the controlled scorer baselines. Architecture, objective, hyperparameters, and checkpoint-selection rule are shared; candidate/pair construction and trained checkpoints are variant-specific.}
+\label{tab:seed-training}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lccc}
+\toprule
+Method & Region R@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+Graph-chain composer only & $30.24\pm0.00$ & $26.37\pm0.00$ & $32.94\pm0.00$ \\
+Supervised Flat Chain Reranker & $30.81\pm0.72$ & $29.42\pm0.89$ & $39.18\pm1.26$ \\
+Heuristic Structural Expansion & $32.87\pm0.00$ & $31.96\pm0.00$ & $45.67\pm0.00$ \\
+HEG chain scorer only & $36.03\pm0.84$ & $30.29\pm0.97$ & $43.70\pm1.43$ \\
+\textbf{HEG-RAG full} & $\mathbf{39.45\pm0.68}$ & $\mathbf{40.43\pm0.91}$ & $\mathbf{68.28\pm1.17}$ \\
+\bottomrule
+\end{tabular}
+\caption{Mean $\pm$ standard deviation for the primary HEG variants and controlled baselines. Learned methods use seeds 13, 21, and 42; graph-chain composer only and Heuristic Structural Expansion are deterministic and therefore have zero deviation. Values are percentages.}
+\label{tab:seed-main-results}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lccc}
+\toprule
+Ablation & Region R@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+Region-first scoring & $27.78\pm0.93$ & $31.91\pm1.16$ & $42.49\pm1.75$ \\
+w/o caption/reference edges & $32.52\pm0.81$ & $28.56\pm1.03$ & $44.41\pm1.58$ \\
+w/o heading/section edges & $29.33\pm0.74$ & $29.70\pm0.88$ & $52.32\pm1.34$ \\
+w/o neighbor edges & $30.51\pm0.86$ & $32.56\pm1.08$ & $47.41\pm1.46$ \\
+w/o cross-page edges & $27.24\pm0.79$ & $38.37\pm1.21$ & $46.94\pm1.69$ \\
+\textbf{HEG-RAG full} & $\mathbf{39.45\pm0.68}$ & $\mathbf{40.43\pm0.91}$ & $\mathbf{68.28\pm1.17}$ \\
+\bottomrule
+\end{tabular}
+\caption{Mean $\pm$ standard deviation over seeds 13, 21, and 42 for the complete edge and scoring ablations. Values are percentages.}
+\label{tab:seed-ablation-results}
+\end{table*}
+
+\section{Prompting and Evaluation Details}
+\label{app:prompt}
+
+For downstream QA, all methods use the same Qwen2-VL reader with temperature 0 and a 256-token output budget; they differ only in retrieved evidence context. Each evidence item is provided as a region image crop with OCR/text context. Baselines without HEG chain relations are serialized as ranked region evidence, while HEG-RAG additionally serializes ordered chain evidence and relation hints. For unanswerable questions, the reader is instructed to abstain when evidence is insufficient.
+
+\paragraph{Reader prompt template.}
+The Qwen2-VL reader receives one user message whose content interleaves text and images. The fixed text template is:
+\begin{quote}
+\small
+\texttt{Answer the question using only the ordered visual evidence below. Each evidence item is an image crop or page image, followed by optional OCR/text context. If the evidence is insufficient, answer exactly: Insufficient evidence. Otherwise, answer concisely with the requested fact or phrase.}
+
+\texttt{Question: \{question\}}
+
+\texttt{Evidence E\{rank\}: \{evidence\_id\}}\\
+\texttt{Region type: \{region\_type\}}\\
+\texttt{Relation to E\{next\_rank\}: \{edge\_type\}}\\
+\texttt{<image crop or page image>}\\
+\texttt{Text/OCR for E\{rank\}: \{ocr\_or\_region\_text\}}
+
+\texttt{Answer:}
+\end{quote}
+The relation line is included only for HEG-RAG chain evidence and only when an adjacent chain edge is available; baselines without HEG chain relations use the same template without relation hints. If no evidence is retrieved, the evidence block is replaced with \texttt{Visual evidence: (no evidence retrieved)} followed by \texttt{Answer:}. We use greedy decoding with temperature 0 and a 256-token maximum output length for all methods.
+
+\section{Baseline Implementation Details}
+\label{app:baseline-details}
+
+Table~\ref{tab:baseline-details} provides implementation details for baselines and HEG-RAG variants; none introduces reference evidence. Heuristic Structural Expansion starts from BM25, Dense BGE, and non-graph RRF seeds and deterministically follows caption--figure/table, immediate-neighbor, and heading--section relations for one hop. It inserts expanded regions by fixed relation priority, deduplicates, and truncates to the shared evidence budget. It uses no learning, feature-weighted edge scoring, query-conditioned relation bonus, multi-hop or cross-page traversal, trace-aware composition, or gold/reference injection. Graph-chain composer only uses HEG seeding, expansion, and composition without a learned scorer. The flat and scorer-only variants use the same scorer architecture and training recipe but separately constructed training candidates, preference pairs, and seed-specific checkpoints; scorer-only additionally uses HEG seeding. Full HEG-RAG enables seeding, expansion, composition, and learned scoring.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{p{0.18\linewidth}p{0.15\linewidth}p{0.23\linewidth}p{0.18\linewidth}>{\centering\arraybackslash}p{0.13\linewidth}p{0.15\linewidth}}
+\toprule
+Method & Retrieval unit & Candidate source & Model / scorer & Budget & Notes \\
+\midrule
+BM25 page-to-region & Page and region text & All parsed pages and regions & BM25 lexical ranking & $K=10$ pages/regions & Page retrieval followed by region selection. \\
+Dense BGE page-to-region & Page and region text & All parsed pages and regions & BGE base encoder & $K=10$ pages/regions & Dense text retrieval with the same page-to-region protocol as BM25. \\
+TextRAG + reranker & Region text & BM25 and Dense BGE candidates & BGE reranker & 80 candidates; top-10 output & Text-only cross-encoder reranking; no HEG edges or chain-order features. \\
+VisRAG page-to-region & Page/region images & All parsed page images and region crops & Frozen VisRAG visual retriever & $K=10$ pages/regions & Visual retrieval baseline; no HEG edges or chain-order features. \\
+RRF HEG+BM25+BGE & Ranked pages, regions, and chain nodes & HEG graph-expansion, BM25, and Dense BGE ranked lists & Reciprocal rank fusion with $k=60$ & $K=10$ pages/regions & RRF performs no graph traversal itself, but one input list is produced by HEG graph expansion. \\
+Supervised Flat Chain Reranker & Deterministically assembled flat candidate chains & BM25, Dense BGE, and non-graph RRF outputs & Separately trained learned chain reranker & $K=10$ pages/regions & Pages first by original rank, then regions by original rank; no HEG seeding, expansion, or composition. \\
+Heuristic Structural Expansion & Deterministically expanded region chains & BM25, Dense BGE, and non-graph RRF seeds & Fixed one-hop structural rules; no learned scorer & $K=10$ pages/regions & Fixed-priority caption--figure/table, immediate-neighbor, and heading--section expansion; no weighted HEG scoring, multi-hop/cross-page traversal, trace-aware composition, or learned scoring. \\
+Graph-chain composer only & Composer-generated evidence chains & Pages and regions from HEG seed ranking & HEG graph expansion and logical Composer; no learned scorer & $K=10$ pages/regions & Uses HEG edges to expand and order candidate evidence chains deterministically. \\
+HEG chain scorer only & Deterministically assembled pre-composer candidate chains & Flat candidates augmented with HEG seed-ranked pages and regions & Separately trained reranker with the same architecture and recipe & $K=10$ pages/regions & Pages first by original rank, then regions by original rank; HEG-aware seeding but no expansion or composition. \\
+HEG-RAG full & Evidence chains & HEG seed ranking, graph expansion, and logical chain composition & Learned chain scorer & $K=10$ pages/regions & Full method: HEG seed ranking, graph expansion, logical composition, and learned chain scoring. \\
+\bottomrule
+\end{tabular}
+}
+\caption{Baseline and system implementation details. The two scorer baselines use the same deterministic page-first, region-second assembly but are trained separately on different candidate pools. Main RRF includes an HEG graph-expansion list; non-graph RRF fuses only BM25 and Dense BGE.}
+\label{tab:baseline-details}
+\end{table*}
+
+\section{Additional Retrieval Results}
+\label{app:additional-results}
+
+This appendix reports retrieval diagnostics that are useful for error analysis but are secondary to the main comparison in Table~\ref{tab:main}. The Supervised Flat Chain Reranker controls for learned chain supervision, whereas Heuristic Structural Expansion is a deterministic structure-aware alternative; their comparison is not a component-wise ablation because candidate construction and learned scoring both differ. Figure~\ref{fig:main-retrieval-bar} visualizes the two primary grounding metrics, and Table~\ref{tab:source} breaks region grounding down by source dataset.
+
+\paragraph{Candidate oracle.}
+For each test question and reported metric, the oracle uses reference annotations only to select the highest-scoring output from the fixed candidate set generated before final ranking. The selections are metric-specific: Page Recall uses the candidate output with the highest page recall; each region metric independently uses its own maximizing output; Chain Node Recall uses the candidate chain with greatest coverage of the union of reference-chain nodes; and Chain LCS uses the generated chain with the highest multi-reference Chain LCS. Different candidates may therefore attain different oracle columns. The oracle neither generates nor injects pages, regions, chains, or reference evidence, so it measures a metric-specific candidate-generation ceiling rather than deployable retrieval performance.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Ablation Setting & Page R@10 & Reg. R@10 & Reg. Hit@10 & Reg. MRR@10 & Reg. NDCG@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+Region-first scoring & 48.20 & 27.78 & 32.61 & 12.99 & 16.92 & 31.91 & 42.49 \\
+w/o caption/reference edges & 48.63 & 32.52 & 29.67 & 14.27 & 18.93 & 28.56 & 44.41 \\
+w/o heading/section edges & 51.50 & 29.33 & 30.07 & 14.48 & 20.89 & 29.70 & 52.32 \\
+w/o neighbor edges & 50.23 & 30.51 & 30.47 & 13.27 & 17.93 & 32.56 & 47.41 \\
+w/o cross-page edges & 47.82 & 27.24 & 29.52 & 13.75 & 19.84 & 38.37 & 46.94 \\
+\midrule
+\textbf{HEG-RAG full} & \textbf{59.55} & \textbf{39.45} & \textbf{38.26} & \textbf{22.08} & \textbf{22.31} & \textbf{40.43} & \textbf{68.28} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Complete ablation metrics corresponding to the compact main-paper ablation table. Values are percentages.}
+\label{tab:ablation-full-supp}
+\end{table*}
+
+\subsection{Statistical Significance and Confidence Intervals}
+\label{app:significance}
+
+We conducted query-level paired percentile bootstrap analysis with 10,000 resamples over the same 190 test instances used in Table~\ref{tab:main}. For every learned method in a comparison, per-query metric values are first averaged over seeds 13, 21, and 42; deterministic methods contribute their single per-query values. Paired query-level differences are then computed and bootstrapped over the same 190 questions. Thus both HEG-RAG and the Supervised Flat Chain Reranker are three-seed averaged before their paired differences are computed, while Heuristic Structural Expansion and other deterministic methods contribute one fixed value per query. Each query, not each seed run, is one bootstrap sampling unit, so the three seeds are not treated as 570 independent samples. This protocol applies to every comparison in Table~\ref{tab:bootstrap-significance}, which reports observed gains, 95\% percentile confidence intervals, and two-sided $p$-values. Both primary-metric intervals exclude zero for all reported comparisons, indicating stability under query-level resampling.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrcrrc}
+\toprule
+& \multicolumn{3}{c}{Region Recall@10} & \multicolumn{3}{c}{Chain LCS} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Comparison & Gain & 95\% CI & $p$ & Gain & 95\% CI & $p$ \\
+\midrule
+HEG-RAG vs.\ BM25       & +23.79 & [17.1, 30.5] & $<.001$ & +45.68 & [38.2, 53.0] & $<.001$ \\
+HEG-RAG vs.\ TextRAG    & +21.04 & [14.5, 27.6] & $<.001$ & +43.95 & [36.7, 51.1] & $<.001$ \\
+HEG-RAG vs.\ VisRAG     & +14.80 & [8.1, 21.5]  & $<.001$ & +36.46 & [28.8, 44.1] & $<.001$ \\
+HEG-RAG vs.\ ColPali    & +11.85 & [4.9, 18.0]  & $<.001$ & +33.17 & [24.8, 40.7] & $<.001$ \\
+HEG-RAG vs.\ MoLoRAG-TF & +7.63  & [1.2, 15.1]  & $<.05$  & +27.11 & [22.4, 39.1] & $<.001$ \\
+HEG-RAG vs.\ Supervised Flat Chain Reranker & +8.64 & [2.4, 14.9] & $.010$ & +29.10 & [22.1, 36.4] & $<.001$ \\
+HEG-RAG vs.\ Heuristic Structural Expansion & +6.58 & [1.8, 10.9] & $.008$ & +22.61 & [16.5, 29.8] & $<.001$ \\
+\bottomrule
+\end{tabular}
+\caption{Query-level paired percentile-bootstrap comparisons on the 190-example test set using 10,000 resamples. Learned-method per-query values are averaged over seeds 13, 21, and 42 before paired resampling; deterministic methods contribute one fixed value per query. Gains are percentage-point differences between HEG-RAG and each baseline. Confidence intervals are 95\% percentile intervals, and $p$-values are two-sided.}
+\label{tab:bootstrap-significance}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/line.drawio.pdf}
+\caption{Visualization of Region Recall@10 and Chain LCS on HEG-ChainBench test.}
+\label{fig:main-retrieval-bar}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Method & \multicolumn{3}{c}{MMLongBench-Doc} & \multicolumn{3}{c}{MultiHop-RAG} & \multicolumn{3}{c}{QASPER} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+ & R@10 & MRR & NDCG & R@10 & MRR & NDCG & R@10 & MRR & NDCG \\
+\midrule
+BM25 page-to-region & 12.40 & 8.40 & 6.20 & 14.80 & 9.20 & 7.40 & 18.35 & 12.60 & 9.59 \\
+Dense BGE page-to-region & 12.85 & 8.85 & 7.55 & 15.05 & 10.05 & 9.10 & 18.50 & 13.05 & 11.70 \\
+RRF HEG+BM25+BGE & 12.95 & 9.10 & 8.10 & 15.40 & 10.30 & 9.90 & 18.66 & 13.73 & 12.16 \\
+TextRAG + reranker & 14.20 & 11.40 & 10.00 & 17.80 & 13.20 & 12.90 & 21.56 & 16.45 & 15.44 \\
+VisRAG page-to-region & 26.81 & 16.29 & 16.87 & 22.38 & 14.95 & 14.64 & 24.71 & 17.02 & 17.13 \\
+ColPali page-to-region & 30.47 & \underline{17.43} & \underline{17.53} & 25.23 & 17.18 & 17.17 & 27.25 & 18.73 & 19.11 \\
+MoLoRAG-TF page-to-region & \underline{31.37} & 17.24 & 17.36 & 33.64 & \underline{20.47} & \underline{21.34} & 30.95 & \underline{20.42} & \underline{21.07} \\
+\midrule
+Graph-chain composer only & 23.60 & 12.20 & 11.80 & 31.50 & 15.10 & 14.90 & 33.78 & 17.34 & 16.79 \\
+Supervised Flat Chain Reranker & 23.47 & 14.03 & 14.57 & 32.54 & 17.81 & 17.64
+& 34.48 & 18.69 & 18.01 \\
+Heuristic Structural Expansion & 26.40 & 13.50 & 15.10 & 33.50 & 16.63 & 17.55 & 36.68 & 18.00 & 18.16 \\
+HEG chain scorer only & 28.90 & 14.30 & 12.50 & \underline{38.20} & 18.20 & 16.00 & \underline{39.30} & 19.08 & 16.89 \\
+\textbf{HEG-RAG full} & \textbf{33.78} & \textbf{17.60} & \textbf{17.80} & \textbf{40.60} & \textbf{22.80} & \textbf{23.10} & \textbf{42.42} & \textbf{24.55} & \textbf{24.76} \\
+\midrule
+Candidate oracle (upper bound) & 34.90 & 31.20 & 23.30 & 43.20 & 37.40 & 29.20 & 43.58 & 40.45 & 30.88 \\
+\bottomrule
+\end{tabular}
+\caption{Source-wise region grounding results on the test set: MMLongBench-Doc ($N=54$), MultiHop-RAG ($N=53$), and QASPER ($N=83$). Metrics are Region Recall@10, Region MRR@10, and Region NDCG@10. Bold marks the best non-oracle system. For each metric, the candidate oracle independently selects the best output from the fixed generated candidate set and introduces no new evidence.}
+\label{tab:source}
+\end{table*}
+
+Heuristic Structural Expansion has higher Region Recall@10 than the Supervised Flat Chain Reranker on all three sources: by 2.93 points on MMLongBench-Doc (26.40 versus 23.47), 0.96 on MultiHop-RAG (33.50 versus 32.54), and 2.20 on QASPER (36.68 versus 34.48). This descriptive comparison does not isolate local structure because the methods differ in candidate construction and learned scoring. Full HEG-RAG remains higher on every source, by 7.38, 7.10, and 5.74 points, respectively; unlike Heuristic Structural Expansion, the complete pipeline includes HEG-aware seeding, weighted query-conditioned multi-hop and cross-page expansion, trace-aware composition, and learned scoring. These source-wise differences are not claimed to be individually significant.
+
+\subsection{Amortized Retrieval Cost}
+\label{app:efficiency}
+
+We analyze efficiency from two perspectives: graph-expansion scalability and amortized retrieval cost. Reusable offline corpus preparation, index construction, and HEG graph construction are divided by the source-specific number of evaluation queries, whereas online retrieval is measured per query. Offline cost is amortized over 54, 53, and 83 test queries for MMLongBench-Doc, MultiHop-RAG, and QASPER, respectively. Answer generation is excluded.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/region.drawio.pdf}
+\caption{Graph expansion scalability across source datasets. We report the average number of total candidate regions and the number of regions scored by HEG-RAG. The percentage denotes the scored-region ratio. HEG-RAG reduces the average scored region pool to 50.3\% overall, with the largest reduction on MMLongBench-Doc.}
+\label{fig:efficiency_region_scalability}
+\end{figure}
+
+Figure~\ref{fig:efficiency_region_scalability} shows that HEG-RAG avoids exhaustive region scoring by visiting only a subset of candidate regions during hierarchical graph expansion. On average, HEG-RAG scores 72.8 regions per query, corresponding to 50.3\% of the candidate region pool. The reduction is most pronounced on MMLongBench-Doc, where HEG-RAG scores only 28.1\% of candidate regions. This indicates that graph-guided expansion is especially useful for long and visually rich documents with large region pools. For smaller or more text-centric sources such as QASPER, HEG-RAG keeps a larger portion of candidate regions to avoid over-pruning potentially useful evidence.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/time.drawio.pdf}
+\caption{Amortized retrieval cost per query, decomposed into reusable offline indexing cost amortized over the evaluation queries and online retrieval latency. Answer generation is excluded.}
+\label{fig:efficiency_e2e_retrieval_latency}
+\end{figure}
+
+Figure~\ref{fig:efficiency_e2e_retrieval_latency} reports amortized retrieval cost. TextRAG + reranker has lower cost, while HEG-RAG additionally performs region extraction and hierarchical evidence-graph construction. The reported total is an amortized computational-cost measure rather than steady-state online retrieval latency.
+
+
+\section{Downstream QA and Faithfulness Results}
+\label{app:qa}
+
+Table~\ref{tab:qa} reports answer-level metrics with the same Qwen2-VL reader across retrieval methods, and Table~\ref{tab:faithfulness} reports results from Qwen-Plus, invoked through the Chat Completions API as a post-generation faithfulness judge. Qwen-Plus only evaluates completed answers and does not participate in retrieval, evidence selection or reranking, chain construction, or answer generation. We keep these tables in the appendix because the paper's primary claims concern evidence grounding and support, while answer exactness is more sensitive to reader prompting and automatic evaluation. For answerable examples, Containment Accuracy is reference-answer containment after lowercasing, replacing punctuation with spaces, removing the English articles \emph{a}, \emph{an}, and \emph{the}, and collapsing whitespace. A prediction receives credit if any normalized reference answer is a substring of the normalized prediction; abstentions receive zero. No semantic judge is used for this metric. This containment-based Accuracy is distinct from the Qwen-Plus-judged Ref. Correct metric in Table~\ref{tab:faithfulness}. Over-refusal is the proportion of answerable examples for which the reader abstains despite the availability of a valid reference answer. The Oracle evidence rows are a separate downstream diagnostic in which the fixed reader receives reference evidence; they are not the retrieval candidate oracle defined above.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrr}
+\toprule
+Method & EM & F1 & Contain. Acc. & Over-refusal \\
+\midrule
+Dense BGE & 23.90 & 27.18 & 30.18 & 37.04 \\
+TextRAG + reranker & 25.97 & 30.50 & 32.83 & 26.76 \\
+BM25 & 27.52 & 32.97 & 33.25 & 27.03 \\
+Graph-chain composer only & 27.51 & 33.40 & 34.61 & 26.88 \\
+\textbf{HEG-RAG full} & \textbf{29.49} & \textbf{34.59} & \textbf{39.67} & \textbf{21.88} \\
+\midrule
+Oracle evidence (upper bound) & 33.52 & 38.33 & 40.38 & 25.47 \\
+\bottomrule
+\end{tabular}
+\caption{Downstream QA results with the same Qwen2-VL reader. Contain. Acc. is normalized reference-answer containment, maximized over available reference answers, and is distinct from Qwen-Plus-judged reference correctness. Bold marks the best non-oracle system. Oracle evidence is a downstream upper-bound diagnostic rather than the retrieval candidate oracle.}
+\label{tab:qa}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lrrrr}
+\toprule
+Method & Ref. Correct & Evidence Supported & Unsupported Claim & Strict Faithful \\
+\midrule
+BM25 & 41.30 & 62.43 & 32.42 & 27.67 \\
+Dense BGE & 43.01 & 65.28 & 28.50 & 38.34 \\
+TextRAG + reranker & 43.70 & 68.91 & 26.42 & 42.15 \\
+Graph-chain composer only & 48.41 & 73.29 & 17.81 & 48.36 \\
+\textbf{HEG-RAG full} & \textbf{53.22} & \textbf{75.80} & \textbf{16.57} & \textbf{56.63} \\
+\midrule
+Oracle evidence (upper bound) & 58.55 & 79.27 & 14.51 & 64.92 \\
+\bottomrule
+\end{tabular}
+\caption{Post-generation faithfulness results from the Qwen-Plus judge invoked through the Chat Completions API. The judge is not used for retrieval or answer generation. Ref. Correct measures judge-assessed semantic correctness against the reference, while Evidence Supported measures judge-assessed grounding in retrieved evidence. Strict Faithful conjoins these two judge decisions, not containment Accuracy and evidence support. Bold marks the best non-oracle system. Oracle evidence is a downstream upper-bound diagnostic rather than the retrieval candidate oracle.}
+\label{tab:faithfulness}
+\end{table*}
+
+\section{Graph Scoring Implementation}
+\label{app:scoring}
+
+\begin{algorithm}[t]
+\small
+\caption{HEG Graph-Chain Composer}
+\label{alg:heg-composer}
+\begin{algorithmic}[1]
+\Require Question $q$, HEG graph $G$, candidate predictions $\{\Pi_m\}_{m=1}^{M}$
+\Ensure Predicted pages $\hat{P}$, regions $\hat{R}$, evidence chain $\hat{C}$, and chain edges $\hat{E}$
+\State Fuse candidate page/region reciprocal ranks into seed scores $S_s(\cdot)$.
+\State Initialize the frontier with top region seeds and regions in top seed pages.
+\While{frontier is not empty}
+    \State Pop region $v$ with predecessor $u$ and hop $h$.
+    \State Score $v$ using seed relevance, lexical overlap, edge weight, role/parser priors, and query bonus.
+    \If{$h$ is below the hop limit}
+        \State Add high-weight neighbors of $v$ to the frontier.
+    \EndIf
+\EndWhile
+\State Select expanded regions, recover their pages, and order evidence using expansion traces and page context.
+\State \Return $\hat{P}, \hat{R}, \hat{C}$, and consecutive chain edges $\hat{E}$.
+\end{algorithmic}
+\end{algorithm}
+
+For reproducibility, we instantiate the feature-based edge scoring function as
+\begin{align}
+g(b,\Phi)=\mathrm{clip}_{[0.05,1.25]}(0.35b+0.9\Phi),
+\end{align}
+where $\Phi=0.24s_{\mathrm{layout}}+0.27s_{\mathrm{ent}}+0.24s_{\mathrm{ref}}+0.18s_{\mathrm{role}}+0.07s_{\mathrm{dist}}$. The balanced graph-expansion setting uses $\lambda_s=0.42$, $\lambda_t=0.26$, $\lambda_{\mathrm{edge}}=0.16$, $\lambda_{\mathrm{role}}=0.10$, $\lambda_{\mathrm{prior}}=0.06$, with hop decay $\zeta=0.88$. These defaults are fixed across all applicable HEG-based experiments and ablations.
+
+\subsection{Parameter Selection}
+\label{sec:parameter_selection}
+
+The graph-expansion configuration was selected using only the fixed 69-question internal-validation partition derived from the official training split. We conducted a coarse training-side search rather than dataset-specific optimization. The selection jointly considered Region Recall@10, Chain LCS, and the average number of scored regions per query, thereby balancing evidence coverage, chain ordering, and computational cost.
+
+We selected one shared HEG operating configuration and froze it before official evaluation. The same graph-scoring weights, hop limit, edge threshold, neighbor budget, and candidate-pool cap were applied unchanged across the three sources, random seeds, and HEG-based variants or edge-removal ablations to which these parameters apply. Heuristic Structural Expansion is governed by its separately specified deterministic one-hop fixed-priority protocol and does not use these weighted graph-expansion settings. Official development and test examples were not used for parameter selection. We treat the selected values as a practical balanced configuration rather than claiming global optimality.
+
+\subsection{Parameter Sensitivity}
+\label{sec:param_sensitivity}
+
+We conduct a one-factor-at-a-time sensitivity analysis on the fixed 69-question internal-validation partition. Each block varies one graph-expansion parameter while holding all remaining settings at their default values. When varying the structural-score weight, we adjust the seed-score weight in the opposite direction so that $\lambda_s+\lambda_t+\lambda_{\mathrm{edge}}+\lambda_{\mathrm{role}}+\lambda_{\mathrm{prior}}=1$. Configuration selection considers Region Recall@10, Chain LCS, and the average number of scored regions per query jointly rather than maximizing any single metric.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{7pt}
+\begin{tabular}{llrrr}
+\toprule
+Parameter & Setting & Reg. R@10 & Chain LCS & Scored Reg./Query \\
+\midrule
+Hop limit
+& 1
+& 37.14
+& 60.72
+& \textbf{55.8} \\
+& $2^{\dagger}$
+& \textbf{40.63}
+& \textbf{69.24}
+& 73.6 \\
+& 3
+& 40.47
+& 68.51
+& 91.4 \\
+\midrule
+Edge threshold
+& 0.45
+& \textbf{40.91}
+& 68.64
+& 87.9 \\
+& $0.55^{\dagger}$
+& 40.63
+& \textbf{69.24}
+& 73.6 \\
+& 0.65
+& 39.08
+& 66.83
+& \textbf{61.7} \\
+\midrule
+$(\lambda_s,\lambda_{\mathrm{edge}})$
+& $(0.46,0.12)$
+& 39.71
+& 67.49
+& \textbf{73.2} \\
+& $(0.42,0.16)^{\dagger}$
+& \textbf{40.63}
+& \textbf{69.24}
+& 73.6 \\
+& $(0.38,0.20)$
+& 40.29
+& 68.73
+& 74.1 \\
+\midrule
+Expanded-pool cap
+& 60
+& 39.16
+& 67.35
+& \textbf{59.8} \\
+& $80^{\dagger}$
+& 40.63
+& \textbf{69.24}
+& 73.6 \\
+& 100
+& \textbf{40.78}
+& 68.91
+& 80.5 \\
+\bottomrule
+\end{tabular}
+\caption{One-factor-at-a-time parameter sensitivity on the fixed 69-question internal-validation partition. Each block varies one parameter while holding all remaining settings fixed. The selected shared HEG configuration is marked with $\dagger$. Scored Reg./Query denotes the average number of regions scored per question. Selection considers region coverage, chain ordering, and computational cost jointly rather than maximizing a single metric. The repeated default rows correspond to the same shared HEG operating configuration.}
+\label{tab:param_sensitivity}
+\end{table*}
+
+Table~\ref{tab:param_sensitivity} indicates that the selected configuration provides a stable trade-off between evidence coverage, chain ordering, and computational cost. Restricting expansion to one hop substantially reduces Chain LCS, suggesting that local structural links alone are insufficient for longer evidence dependencies. Increasing the hop limit to three substantially enlarges the scored region pool without providing a corresponding retrieval improvement.
+
+A lower edge threshold retains more candidate relations and can slightly improve region coverage, but it also introduces additional ordering noise and computational cost. Conversely, a higher threshold removes useful structural bridges. The structural-score analysis similarly suggests that assigning too little weight to graph relations approaches flat relevance ranking, whereas excessive structural weighting increases sensitivity to parser and edge noise.
+
+Finally, increasing the expanded-pool cap beyond 80 provides little additional region coverage, while a cap of 60 removes potentially useful evidence. We therefore use the two-hop, 0.55-threshold, 80-region configuration with $(\lambda_s,\lambda_{\mathrm{edge}})=(0.42,0.16)$ as a balanced operating point rather than claiming that it is globally optimal.
+
+\section{Confidence Tier Analysis}
+
+Table~\ref{tab:tier-analysis} gives diagnostic retrieval results grouped by confidence tier. This analysis does not introduce confidence tier as a new main conclusion; it tests whether manual verification and quality stratification reflect annotation difficulty and retrievability. High-tier examples generally have higher Page R@10, Region R@10, Chain Node R@10, and Chain LCS than low-tier examples, suggesting that confidence tiers are useful for training filtering and error analysis.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Confidence tier & N & Page R@10 & Region R@10 & Region Hit@10 & Region MRR@10 & Region NDCG@10 & Chain Node R@10 & Chain LCS \\
+\midrule
+High & 76 & 72.30 & 49.80 & 46.60 & 29.10 & 29.00 & 53.40 & 84.70 \\
+Medium & 48 & 61.00 & 40.70 & 39.50 & 22.30 & 22.10 & 41.80 & 69.50 \\
+Low & 66 & 43.81 & 26.62 & 27.75 & 13.84 & 14.76 & 24.50 & 48.48 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Diagnostic HEG-RAG results on HEG-ChainBench test grouped by confidence tier. Values are percentages. Confidence tier is determined by evidence completeness, region-grounding accuracy, and chain reliability during manual quality verification.}
+\label{tab:tier-analysis}
+\end{table*}
+
+These results support a cautious interpretation: manual verification and confidence tiers do not guarantee that every example is noise-free, but they provide an operational quality-control signal. The scorer uses high- and medium-tier examples only from the training split; test-tier analysis is diagnostic and is not used for training.
+
+\FloatBarrier
+\raggedbottom
+\widowpenalty=10000
+\clubpenalty=10000
+\section{Additional Case Studies}
+\label{app:case-studies}
+
+\paragraph{Multi-hop agreement.}
+One MultiHop-RAG case asks whether Polygon and Engadget agree about immediate availability in two Steam Deck OLED reports published seconds apart. HEG-RAG answers \emph{Yes}, while dense retrieval and TextRAG answer \emph{No}, and the composer-only variant abstains. The example requires connecting two reports, publication time, and availability claims, showing that evidence chains apply not only to same-page charts but also to cross-document fact alignment.
+
+\paragraph{Same answer, different evidence quality.}
+In another MultiHop-RAG case, several baselines answer \emph{Sam Altman}, but their gold-region recall is 0. HEG-RAG retrieves all gold regions, including evidence about OpenAI, the board, Microsoft, and Altman's departure. Final answer accuracy can therefore hide grounding failures: a model may guess an entity from background knowledge without retrieving the full support chain.
+
+\paragraph{Visual and scientific-document aggregation.}
+In a MMLongBench-Doc case, the question asks how many GPT-4V examples are listed in a paper. HEG-RAG answers correctly, while BM25, Dense, and composer-only variants fail or abstain. The example requires aggregating repeated visual-example mentions across regions, not matching a single local phrase.
+
+\paragraph{Failure case.}
+HEG-RAG still struggles with list aggregation and table-heavy questions when parsing or automatic region alignment is noisy. Questions requiring exhaustive list extraction or precise table-condition extraction remain difficult. Failures often arise from table regions being split incompletely or out of order, or from graph expansion finding the right page but not preserving fine-grained row/column structure.
+
+\end{document}

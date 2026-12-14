@@ -1,0 +1,70 @@
+# LaTeX build intermediates
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.run.xml
+*.synctex
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.loa
+*.lol
+*.nav
+*.snm
+*.vrb
+*.xdv
+*.dvi
+*.idx
+*.ilg
+*.ind
+*.glg
+*.glo
+*.gls
+*.acn
+*.acr
+*.alg
+*.ist
+*.loe
+*.thm
+*.blx.bib
+*-blx.bib
+*.synctex(busy)
+
+# Local build and page inspection output
+/_pagecheck/
+/build/
+/out/
+/latex.out/
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+~$*
+
+# Backups and temporary files
+*.bak
+*.bak_*
+*.backup
+*.tmp
+*.temp
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Keep manuscript PDFs and PDF figures under version control.
